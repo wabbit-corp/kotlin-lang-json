@@ -2,6 +2,7 @@ package one.wabbit.lang.json
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import one.wabbit.parsing.EmptySpan
 
 class JsonSpec {
@@ -247,5 +248,51 @@ class JsonSpec {
             ),
             p("[1,2 3,]"),
         )
+    }
+
+    @Test
+    fun `rejects unterminated strings, arrays, objects, and excessive depth`() {
+        assertFailsWith<Exception> { p("\"Atlas") }
+        assertFailsWith<Exception> { p("\"Atlas\\") }
+        assertFailsWith<Exception> { p("'Atlas") }
+        assertFailsWith<Exception> { p("[1, 2") }
+        assertFailsWith<Exception> { p("{\"a\": 1") }
+
+        val deep = "[".repeat(10) + "1" + "]".repeat(10)
+        assertFailsWith<Exception> {
+            JsonNode.parseWithEmptySpans(deep, JsonParseOptions(maxDepth = 5))
+        }
+        val okDepth = JsonNode.parseWithEmptySpans(deep, JsonParseOptions(maxDepth = 10))
+        assertEquals(JsonNode.Type.Array, okDepth.type)
+    }
+
+    @Test
+    fun `strict mode enforces RFC 8259 grammar`() {
+        fun strict(s: String) = JsonNode.parseWithEmptySpans(s, JsonParseOptions.Strict)
+
+        assertEquals(
+            JsonNode.Object(
+                listOf(
+                    JsonNode.Field(JsonNode.String("name", EmptySpan), JsonNode.String("Atlas", EmptySpan)),
+                    JsonNode.Field(JsonNode.String("count", EmptySpan), JsonNode.Number("42", EmptySpan)),
+                ),
+                EmptySpan,
+            ),
+            strict("{\"name\": \"Atlas\", \"count\": 42}"),
+        )
+
+        assertFailsWith<Exception> { strict("{\"n\":+1}") }
+        assertFailsWith<Exception> { strict("{\"name\":\"Atlas\" \"description\":\"Payroll\"}") }
+        assertFailsWith<Exception> { strict("[1, 2,]") }
+        assertFailsWith<Exception> { strict("{\"a\": 1,}") }
+        assertFailsWith<Exception> { strict("[1 2]") }
+        assertFailsWith<Exception> { strict("'single'") }
+        assertFailsWith<Exception> { strict("{'a': 1}") }
+        assertFailsWith<Exception> { strict("True") }
+        assertFailsWith<Exception> { strict("None") }
+        assertFailsWith<Exception> { strict("\"\\x58\"") }
+        assertFailsWith<Exception> { strict("\"line\nbreak\"") }
+        assertFailsWith<Exception> { strict("01") }
+        assertFailsWith<Exception> { strict("\u00A0{}") }
     }
 }

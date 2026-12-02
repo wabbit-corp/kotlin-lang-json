@@ -12,6 +12,40 @@ import one.wabbit.parsing.PosOnlySpan
 import one.wabbit.parsing.TextAndPosSpan
 import one.wabbit.parsing.TextOnlySpan
 
+/** Explicit parser policy controlling RFC 8259 strictness and nesting bounds. */
+data class JsonParseOptions(
+    val allowSingleQuotedStrings: Boolean = true,
+    val allowPythonLiterals: Boolean = true,
+    val allowHexEscapes: Boolean = true,
+    val allowLeadingPlus: Boolean = true,
+    val allowOptionalCommas: Boolean = true,
+    val allowTrailingCommas: Boolean = true,
+    val allowUnescapedControlChars: Boolean = true,
+    val allowUnicodeWhitespace: Boolean = true,
+    val maxDepth: Int = 512,
+) {
+    init {
+        require(maxDepth > 0) { "maxDepth must be > 0, got $maxDepth" }
+    }
+
+    companion object {
+        /** Lenient JSON dialect supporting legacy extensions (default for backward compatibility). */
+        val Lenient: JsonParseOptions = JsonParseOptions()
+
+        /** Strict RFC 8259 JSON dialect with explicit nesting bound. */
+        val Strict: JsonParseOptions = JsonParseOptions(
+            allowSingleQuotedStrings = false,
+            allowPythonLiterals = false,
+            allowHexEscapes = false,
+            allowLeadingPlus = false,
+            allowOptionalCommas = false,
+            allowTrailingCommas = false,
+            allowUnescapedControlChars = false,
+            allowUnicodeWhitespace = false,
+        )
+    }
+}
+
 @Serializable
 sealed interface JsonNode<Span> {
     val span: Span
@@ -83,64 +117,109 @@ sealed interface JsonNode<Span> {
             }
 
     companion object {
-        // Loosely follows https://www.ietf.org/rfc/rfc4627.txt
-        fun <Span> parse(input: CharInput<Span>): JsonNode<Span> = parseJson(input)
+        // Follows RFC 8259 when using JsonParseOptions.Strict; supports lenient extensions under JsonParseOptions.Lenient.
+        fun <Span> parse(
+            input: CharInput<Span>,
+            options: JsonParseOptions = JsonParseOptions.Lenient,
+        ): JsonNode<Span> = parseJson(input, options)
 
-        fun parseWithTextAndPosSpans(input: kotlin.String): JsonNode<TextAndPosSpan> =
-            parseJson(CharInput.withTextAndPosSpans(input))
+        fun parseWithTextAndPosSpans(
+            input: kotlin.String,
+            options: JsonParseOptions = JsonParseOptions.Lenient,
+        ): JsonNode<TextAndPosSpan> =
+            parseJson(CharInput.withTextAndPosSpans(input), options)
 
-        fun parseWithPosSpans(input: kotlin.String): JsonNode<PosOnlySpan> =
-            parseJson(CharInput.withPosOnlySpans(input))
+        fun parseWithPosSpans(
+            input: kotlin.String,
+            options: JsonParseOptions = JsonParseOptions.Lenient,
+        ): JsonNode<PosOnlySpan> =
+            parseJson(CharInput.withPosOnlySpans(input), options)
 
-        fun parseWithEmptySpans(input: kotlin.String): JsonNode<EmptySpan> =
-            parseJson(CharInput.withEmptySpans(input))
+        fun parseWithEmptySpans(
+            input: kotlin.String,
+            options: JsonParseOptions = JsonParseOptions.Lenient,
+        ): JsonNode<EmptySpan> =
+            parseJson(CharInput.withEmptySpans(input), options)
 
-        fun parseWithTextSpans(input: kotlin.String): JsonNode<TextOnlySpan> =
-            parseJson(CharInput.withTextOnlySpans(input))
+        fun parseWithTextSpans(
+            input: kotlin.String,
+            options: JsonParseOptions = JsonParseOptions.Lenient,
+        ): JsonNode<TextOnlySpan> =
+            parseJson(CharInput.withTextOnlySpans(input), options)
 
         private fun <Span> CharInput<Span>.fail(message: kotlin.String): Nothing =
             throw Exception("$message at $this")
 
-        private fun <Span> skipSpaces(input: CharInput<Span>): Span {
+        private fun <Span> skipSpaces(input: CharInput<Span>, options: JsonParseOptions): Span {
             val start: CharInput.Mark = input.mark()
             while (true) {
                 val char = input.current
-                when {
-                    char == CharInput.EOB -> return input.capture(start)
-                    // NOTE: more lenient than the actual JSON spec since it allows any Unicode
-                    // whitespace.
-                    char.isWhitespace() -> input.advance()
-                    else -> return input.capture(start)
+                val isSpace = when {
+                    char == CharInput.EOB -> false
+                    options.allowUnicodeWhitespace -> char.isWhitespace()
+                    else -> char == ' ' || char == '\t' || char == '\n' || char == '\r'
+                }
+                if (isSpace) {
+                    input.advance()
+                } else {
+                    return input.capture(start)
                 }
             }
         }
 
-        private fun <Span> parseJson(input: CharInput<Span>): JsonNode<Span> {
-            skipSpaces(input)
-            val node = parseValue(input)
-            skipSpaces(input)
+        private fun <Span> parseJson(
+            input: CharInput<Span>,
+            options: JsonParseOptions,
+        ): JsonNode<Span> {
+            skipSpaces(input, options)
+            val node = parseValue(input, options, depth = 0)
+            skipSpaces(input, options)
             if (input.current != CharInput.EOB) {
                 input.fail("Unexpected character: ${input.current}")
             }
             return node
         }
 
-        private fun <Span> parseValue(input: CharInput<Span>): JsonNode<Span> {
-            skipSpaces(input)
+        private fun <Span> parseValue(
+            input: CharInput<Span>,
+            options: JsonParseOptions,
+            depth: Int,
+        ): JsonNode<Span> {
+            skipSpaces(input, options)
             return when (input.current) {
-                '[' -> parseArray(input)
-                '{' -> parseObject(input)
-                '"' -> parseString(input, StringType.DOUBLE)
-                '\'' -> parseString(input, StringType.SINGLE)
+                '[' -> parseArray(input, options, depth)
+                '{' -> parseObject(input, options, depth)
+                '"' -> parseString(input, StringType.DOUBLE, options)
+                '\'' -> {
+                    if (!options.allowSingleQuotedStrings) {
+                        input.fail("Single-quoted strings are not allowed in strict JSON")
+                    }
+                    parseString(input, StringType.SINGLE, options)
+                }
                 't',
-                'f',
+                'f' -> parseBoolean(input, options)
                 'T',
-                'F' -> parseBoolean(input)
-                'n',
-                'N' -> parseNull(input)
+                'F' -> {
+                    if (!options.allowPythonLiterals) {
+                        input.fail("Unexpected character: ${input.current}")
+                    }
+                    parseBoolean(input, options)
+                }
+                'n' -> parseNull(input, options)
+                'N' -> {
+                    if (!options.allowPythonLiterals) {
+                        input.fail("Unexpected character: ${input.current}")
+                    }
+                    parseNull(input, options)
+                }
                 in '0'..'9',
-                '-',
-                '+' -> parseNumber(input)
+                '-' -> parseNumber(input, options)
+                '+' -> {
+                    if (!options.allowLeadingPlus) {
+                        input.fail("Leading '+' sign is not allowed in strict JSON numbers")
+                    }
+                    parseNumber(input, options)
+                }
                 else -> input.fail("Unexpected character: ${input.current}")
             }
         }
@@ -159,7 +238,10 @@ sealed interface JsonNode<Span> {
             }
         }
 
-        private fun <Span> parseNull(input: CharInput<Span>): JsonNode.Null<Span> {
+        private fun <Span> parseNull(
+            input: CharInput<Span>,
+            options: JsonParseOptions,
+        ): JsonNode.Null<Span> {
             val start = input.mark()
             when (input.current) {
                 'n' -> input.expect("null")
@@ -167,11 +249,14 @@ sealed interface JsonNode<Span> {
                 else -> input.fail("Expected 'n' or 'N', got '${input.current}'")
             }
             val span = input.capture(start)
-            skipSpaces(input)
+            skipSpaces(input, options)
             return JsonNode.Null(span)
         }
 
-        private fun <Span> parseBoolean(input: CharInput<Span>): JsonNode.Boolean<Span> {
+        private fun <Span> parseBoolean(
+            input: CharInput<Span>,
+            options: JsonParseOptions,
+        ): JsonNode.Boolean<Span> {
             val start = input.mark()
             val value =
                 when (input.current) {
@@ -195,7 +280,7 @@ sealed interface JsonNode<Span> {
                 }
 
             val span = input.capture(start)
-            skipSpaces(input)
+            skipSpaces(input, options)
             return JsonNode.Boolean(value, span)
         }
 
@@ -207,6 +292,7 @@ sealed interface JsonNode<Span> {
         private fun <Span> parseString(
             input: CharInput<Span>,
             type: StringType,
+            options: JsonParseOptions,
         ): JsonNode.String<Span> {
             val start = input.mark()
             val sb = StringBuilder()
@@ -220,7 +306,13 @@ sealed interface JsonNode<Span> {
             input.expect(quoteChar)
 
             while (input.current != quoteChar) {
+                if (input.current == CharInput.EOB) {
+                    input.fail("Unterminated string literal")
+                }
                 if (input.current != '\\') {
+                    if (!options.allowUnescapedControlChars && input.current.code in 0x00..0x1F) {
+                        input.fail("Unescaped control character U+${input.current.code.toString(16).padStart(4, '0')} in string")
+                    }
                     sb.append(input.current)
                     input.advance()
                     continue
@@ -228,18 +320,10 @@ sealed interface JsonNode<Span> {
                 input.advance()
 
                 val escaped = input.current
+                if (escaped == CharInput.EOB) {
+                    input.fail("Unterminated escape sequence in string literal")
+                }
 
-                //          char = unescaped /
-                //                escape (
-                //                    %x22 /          ; "    quotation mark  U+0022
-                //                    %x5C /          ; \    reverse solidus U+005C
-                //                    %x2F /          ; /    solidus         U+002F
-                //                    %x62 /          ; b    backspace       U+0008
-                //                    %x66 /          ; f    form feed       U+000C
-                //                    %x6E /          ; n    line feed       U+000A
-                //                    %x72 /          ; r    carriage return U+000D
-                //                    %x74 /          ; t    tab             U+0009
-                //                    %x75 4HEXDIG )  ; uXXXX                U+XXXX
                 when (escaped) {
                     quoteChar,
                     '\\',
@@ -287,6 +371,9 @@ sealed interface JsonNode<Span> {
 
                     // NOTE: This is a non-standard extension to the JSON spec.
                     'x' -> {
+                        if (!options.allowHexEscapes) {
+                            input.fail("Hex escape \\x is not allowed in strict JSON")
+                        }
                         input.advance()
                         val hex = input.take(2) ?: input.fail("Invalid escape: $escaped")
                         if (
@@ -303,72 +390,115 @@ sealed interface JsonNode<Span> {
             }
             input.expect(quoteChar)
             val span = input.capture(start)
-            skipSpaces(input)
+            skipSpaces(input, options)
             return JsonNode.String(sb.toString(), span)
         }
 
-        private fun <Span> parseArray(input: CharInput<Span>): JsonNode.Array<Span> {
+        private fun <Span> parseArray(
+            input: CharInput<Span>,
+            options: JsonParseOptions,
+            depth: Int,
+        ): JsonNode.Array<Span> {
+            if (depth >= options.maxDepth) {
+                input.fail("Maximum JSON nesting depth (${options.maxDepth}) exceeded")
+            }
             val start = input.mark()
             input.expect('[')
 
             val elements = mutableListOf<JsonNode<Span>>()
+            skipSpaces(input, options)
             while (input.current != ']') {
-                skipSpaces(input)
-                if (input.current == ']') break
+                if (input.current == CharInput.EOB) {
+                    input.fail("Unterminated array")
+                }
 
-                elements.add(parseValue(input))
+                elements.add(parseValue(input, options, depth + 1))
 
-                // NOTE: This is a non-standard extension to the JSON spec: trailing (and optional)
-                // commas in arrays.
                 if (input.current == ',') {
                     input.advance()
+                    skipSpaces(input, options)
+                    if (input.current == ']' && !options.allowTrailingCommas) {
+                        input.fail("Trailing comma is not allowed in strict JSON array")
+                    }
+                } else if (input.current != ']') {
+                    if (!options.allowOptionalCommas) {
+                        input.fail("Expected ',' or ']', got '${input.current}'")
+                    }
+                    skipSpaces(input, options)
                 }
             }
 
             input.expect(']')
             val span = input.capture(start)
-            skipSpaces(input)
+            skipSpaces(input, options)
             return JsonNode.Array(elements, span)
         }
 
-        private fun <Span> parseObject(input: CharInput<Span>): JsonNode.Object<Span> {
+        private fun <Span> parseObject(
+            input: CharInput<Span>,
+            options: JsonParseOptions,
+            depth: Int,
+        ): JsonNode.Object<Span> {
+            if (depth >= options.maxDepth) {
+                input.fail("Maximum JSON nesting depth (${options.maxDepth}) exceeded")
+            }
             val start = input.mark()
             input.expect('{')
             val fields = mutableListOf<JsonNode.Field<Span>>()
+            skipSpaces(input, options)
             while (input.current != '}') {
-                skipSpaces(input)
-                if (input.current == '}') break
+                if (input.current == CharInput.EOB) {
+                    input.fail("Unterminated object")
+                }
 
                 val key =
                     when (input.current) {
-                        '"' -> parseString(input, StringType.DOUBLE)
-                        '\'' -> parseString(input, StringType.SINGLE)
+                        '"' -> parseString(input, StringType.DOUBLE, options)
+                        '\'' -> {
+                            if (!options.allowSingleQuotedStrings) {
+                                input.fail("Single-quoted object keys are not allowed in strict JSON")
+                            }
+                            parseString(input, StringType.SINGLE, options)
+                        }
                         else -> input.fail("Expected '\"' or '\'', got '${input.current}'")
                     }
 
                 input.expect(':')
 
-                val value = parseValue(input)
+                val value = parseValue(input, options, depth + 1)
                 fields.add(JsonNode.Field(key, value))
 
-                // NOTE: This is a non-standard extension to the JSON spec: trailing (and optional)
-                // commas.
                 if (input.current == ',') {
                     input.advance()
+                    skipSpaces(input, options)
+                    if (input.current == '}' && !options.allowTrailingCommas) {
+                        input.fail("Trailing comma is not allowed in strict JSON object")
+                    }
+                } else if (input.current != '}') {
+                    if (!options.allowOptionalCommas) {
+                        input.fail("Expected ',' or '}', got '${input.current}'")
+                    }
+                    skipSpaces(input, options)
                 }
             }
             input.expect('}')
             val span = input.capture(start)
-            skipSpaces(input)
+            skipSpaces(input, options)
             return JsonNode.Object(fields, span)
         }
 
-        private fun <Span> parseNumber(input: CharInput<Span>): JsonNode.Number<Span> {
+        private fun <Span> parseNumber(
+            input: CharInput<Span>,
+            options: JsonParseOptions,
+        ): JsonNode.Number<Span> {
             val start = input.mark()
             val sb = StringBuilder()
 
             // NOTE: This is a non-standard extension to the JSON spec: leading '+' sign.
             if (input.current == '-' || input.current == '+') {
+                if (input.current == '+' && !options.allowLeadingPlus) {
+                    input.fail("Leading '+' sign is not allowed in strict JSON numbers")
+                }
                 if (input.current == '-') sb.append(input.current)
                 input.advance()
             }
@@ -377,6 +507,9 @@ sealed interface JsonNode<Span> {
             if (input.current == '0') {
                 sb.append('0')
                 input.advance()
+                if (!options.allowOptionalCommas && input.current in '0'..'9') {
+                    input.fail("Leading zeros are not allowed in strict JSON numbers")
+                }
             } else {
                 if (input.current !in '1'..'9') {
                     input.fail("Invalid number: ${input.current}")
@@ -420,7 +553,7 @@ sealed interface JsonNode<Span> {
             }
 
             val span = input.capture(start)
-            skipSpaces(input)
+            skipSpaces(input, options)
             return JsonNode.Number(sb.toString(), span)
         }
     }
