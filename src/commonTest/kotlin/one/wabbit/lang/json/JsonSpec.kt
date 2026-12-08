@@ -251,7 +251,7 @@ class JsonSpec {
     }
 
     @Test
-    fun `rejects unterminated strings, arrays, objects, and excessive depth`() {
+    fun rejectsUnterminatedStringsArraysObjectsAndExcessiveDepth() {
         assertFailsWith<Exception> { p("\"Atlas") }
         assertFailsWith<Exception> { p("\"Atlas\\") }
         assertFailsWith<Exception> { p("'Atlas") }
